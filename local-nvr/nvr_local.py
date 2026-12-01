@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 # ================= CONFIGURACIÓN =================
-RELAY_HOST = "vigilancia-focal.onrender.com"
+RELAY_HOST = "camera-privserver.onrender.com"
 CLOUD_CAMERAS_API = f"https://{RELAY_HOST}/api/cameras"
 CLOUD_VIEWER_WSS = f"wss://{RELAY_HOST}/ws/viewer/{{cam_id}}"
 
@@ -29,8 +29,8 @@ AUTH_HEADERS = {"X-API-Token": NVR_TOKEN}
 
 RECORDINGS_DIR = Path("recordings")
 RECORDINGS_DIR.mkdir(exist_ok=True)
-SEGMENT_SECONDS = 30
-RECORD_FPS = 10
+SEGMENT_SECONDS = 60
+RECORD_FPS = 15
 IDLE_TIMEOUT_SECONDS = 12  # Tiempo sin frames para cerrar grabación y marcar offline
 POLL_INTERVAL_SECONDS = 5  # Frecuencia de descubrimiento de nuevas cámaras
 FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
