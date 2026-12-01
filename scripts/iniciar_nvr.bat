@@ -1,6 +1,6 @@
 @echo off
 setlocal
-
+if "%NVR_TOKEN%"=="" set /p "NVR_TOKEN=Ingresa el NVR_TOKEN de acceso: "
 :: Calcula la ruta absoluta ANTES del bloque IF para evitar expansion vacia
 for %%I in ("%~dp0..") do set "KIT_ROOT=%%~fI"
 
