@@ -4,11 +4,12 @@
 #include "esp_camera.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/base64.h"
+#include "tinyml_detector.h"
 
 // ================= CONFIGURACIÓN =================
-#define CAMERA_ID "cam3"
-static const char* WIFI_SSID   = "Alumnos";
-static const char* WIFI_PASS   = "";
+// 1 = Solo prueba local TinyML sin Wi-Fi/Render (Tema 3)
+// 0 = Operación híbrida: TinyML activa el streaming seguro hacia Render (Tema 4)
+#define TINYML_ONLY_MODE 1
 
 static const char* CAM_TOKEN = "PEGA_AQUI_TU_CAM_TOKEN";
 
@@ -16,47 +17,72 @@ static const char* RELAY_HOST  = "camera-privserver.onrender.com"; // Sin https:
 static const uint16_t RELAY_PORT = 443;
 static const char* RELAY_PATH    = "/ws/cam/" CAMERA_ID;
 
-static const uint32_t FRAME_DELAY_MS = 200; // ~10 FPS
-// =================================================
+// Parámetros de detección en el borde
+static const char* TARGET_LABEL         = "person";
+static const float PERSON_MIN_CONF      = 0.60f;  // Umbral de confianza (0.0 - 1.0)
+static const uint8_t CONFIRM_HITS       = 2;      // Detecciones seguidas para disparar
+static const uint32_t STREAM_COOLDOWN_MS = 15000; // Segundos mínimos transmitiendo tras evento
+static const uint32_t RECHECK_EVERY_MS   = 2500;  // Revalida con TinyML mientras transmite
+static const uint32_t FRAME_DELAY_MS    = 100;   // ~10 FPS en modo transmisión
 
+// QVGA (320x240) decodifica 4x más rápido que VGA y empata con imgsz=320 en YOLO26n
+#define CAM_FRAME_SIZE FRAMESIZE_QVGA
+#define CAM_MAX_WIDTH  320
+#define CAM_MAX_HEIGHT 240
+
+// ============================================================================
+// 2. PINOUT DUAL (AI-THINKER ESP32-CAM vs ESP32-S3 N16R8 CAM)
+// ============================================================================
 #if defined(CAMERA_MODEL_ESP32S3_EYE)
   // Pinout estándar Freenove / ESP32-S3-WROOM-1 N16R8 CAM
-  // (Verifica contra el esquemático de tu placa; clones como Yahboom invierten Y2-Y6)
-  #define PWDN_GPIO_NUM     -1
-  #define RESET_GPIO_NUM    -1
-  #define XCLK_GPIO_NUM     15
-  #define SIOD_GPIO_NUM      4
-  #define SIOC_GPIO_NUM      5
-  #define Y9_GPIO_NUM       16
-  #define Y8_GPIO_NUM       17
-  #define Y7_GPIO_NUM       18
-  #define Y6_GPIO_NUM       12
-  #define Y5_GPIO_NUM       10
-  #define Y4_GPIO_NUM        8
-  #define Y3_GPIO_NUM        9
-  #define Y2_GPIO_NUM       11
-  #define VSYNC_GPIO_NUM     6
-  #define HREF_GPIO_NUM      7
-  #define PCLK_GPIO_NUM     13
+  #define PWDN_GPIO_NUM   -1
+  #define RESET_GPIO_NUM  -1
+  #define XCLK_GPIO_NUM   15
+  #define SIOD_GPIO_NUM    4
+  #define SIOC_GPIO_NUM    5
+  #define Y9_GPIO_NUM     16
+  #define Y8_GPIO_NUM     17
+  #define Y7_GPIO_NUM     18
+  #define Y6_GPIO_NUM     12
+  #define Y5_GPIO_NUM     10
+  #define Y4_GPIO_NUM      8
+  #define Y3_GPIO_NUM      9
+  #define Y2_GPIO_NUM     11
+  #define VSYNC_GPIO_NUM   6
+  #define HREF_GPIO_NUM    7
+  #define PCLK_GPIO_NUM   13
 #else
-  // Pines AI-Thinker ESP32-CAM originales
-  #define PWDN_GPIO_NUM     32
-  #define RESET_GPIO_NUM    -1
-  #define XCLK_GPIO_NUM      0
-  #define SIOD_GPIO_NUM     26
-  #define SIOC_GPIO_NUM     27
-  #define Y9_GPIO_NUM       35
-  #define Y8_GPIO_NUM       34
-  #define Y7_GPIO_NUM       39
-  #define Y6_GPIO_NUM       36
-  #define Y5_GPIO_NUM       21
-  #define Y4_GPIO_NUM       19
-  #define Y3_GPIO_NUM       18
-  #define Y2_GPIO_NUM        5
-  #define VSYNC_GPIO_NUM    25
-  #define HREF_GPIO_NUM     23
-  #define PCLK_GPIO_NUM     22
+  // AI-Thinker ESP32-CAM
+  #define PWDN_GPIO_NUM   32
+  #define RESET_GPIO_NUM  -1
+  #define XCLK_GPIO_NUM    0
+  #define SIOD_GPIO_NUM   26
+  #define SIOC_GPIO_NUM   27
+  #define Y9_GPIO_NUM     35
+  #define Y8_GPIO_NUM     34
+  #define Y7_GPIO_NUM     39
+  #define Y6_GPIO_NUM     36
+  #define Y5_GPIO_NUM     21
+  #define Y4_GPIO_NUM     19
+  #define Y3_GPIO_NUM     18
+  #define Y2_GPIO_NUM      5
+  #define VSYNC_GPIO_NUM  25
+  #define HREF_GPIO_NUM   23
+  #define PCLK_GPIO_NUM   22
 #endif
+
+enum SystemState {
+    STATE_STANDBY_EDGE,
+    STATE_STREAMING_EVENT
+};
+
+static SystemState currentState = STATE_STANDBY_EDGE;
+static TinyMLDetector detector;
+
+static uint8_t consecutiveHits = 0;
+static uint32_t streamUntilMs  = 0;
+static uint32_t lastRecheckMs  = 0;
+static String relayWsPath;
 
 static WiFiClientSecure tlsClient;
 
@@ -102,9 +128,9 @@ static bool initCamera() {
 
     cfg.xclk_freq_hz = 10000000;          // 10 MHz para reducir sobrecarga DMA/FB-OVF
     cfg.pixel_format = PIXFORMAT_JPEG;
-    cfg.frame_size   = FRAMESIZE_VGA;     // Usa FRAMESIZE_QVGA si persiste FB-OVF
-    cfg.jpeg_quality = 16;                // 10-63 (mayor valor = más compresión)
-    cfg.fb_count     = 2;
+    cfg.frame_size   = CAM_FRAME_SIZE;     // Usa FRAMESIZE_QVGA si persiste FB-OVF
+    cfg.jpeg_quality = 18;                // 10-63 (mayor valor = más compresión)
+    cfg.fb_count     = 1;
     cfg.fb_location  = CAMERA_FB_IN_PSRAM;
     cfg.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
 
@@ -116,7 +142,8 @@ static bool initCamera() {
     return true;
 }
 
-static void connectWiFi() {
+bool connectWiFi() {
+    if (WiFi.status() == WL_CONNECTED) return true;
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
     WiFi.begin(WIFI_SSID,WIFI_PASS);
@@ -125,8 +152,14 @@ static void connectWiFi() {
     while (WiFi.status() != WL_CONNECTED) {
         delay(500);
         Serial.print(".");
+
     }
-    Serial.printf("\n[WIFI] IP: %s\n", WiFi.localIP().toString().c_str());
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.printf("\n[WIFI] Conectado | IP: %s\n", WiFi.localIP().toString().c_str());
+        return true;
+    }
+    Serial.println("\n[WIFI] Timeout de conexión.");
+    return false;
 }
 
 // Despierta el servicio gratuito de Render antes de abrir el WebSocket
@@ -261,45 +294,133 @@ static bool sendWsBinaryFrame(const uint8_t* payload, size_t len) {
     return true;
 }
 
+void onPersonConfirmed(const TinyMLResult& res) {
+    Serial.printf("[EVENTO] Persona confirmada | conf=%.2f | count=%u | centro=(%u,%u) | inf=%dms\n",
+                  res.max_confidence, res.person_count, res.cx, res.cy, res.inference_ms);
+    // Punto de extensión futuro:
+    // Aquí puedes enviar una alerta HTTP POST a un webhook de Render, Telegram o ntfy.sh
+    // usando WiFiClientSecure antes o en paralelo al inicio del streaming.
+}
+
 void setup() {
     Serial.begin(115200);
     delay(300);
 
+#if defined(CAMERA_MODEL_ESP32S3_EYE)
+    Serial.println("\n=== Nodo TinyML IoT: ESP32-S3 N16R8 ===");
+#else
+    Serial.println("\n=== Nodo TinyML IoT: AI-Thinker ESP32-CAM ===");
+#endif
+
     if (!initCamera()) {
-        while (true) {
-            delay(1000);
-        }
+        Serial.println("[FATAL] Cámara falló. Reiniciando en 5s...");
+        delay(5000);
+        ESP.restart();
     }
 
-    connectWiFi();
-    wakeRenderService();
+    if (!detector.begin(CAM_MAX_WIDTH, CAM_MAX_HEIGHT)) {
+        Serial.println("[FATAL] TinyML falló. Reiniciando en 5s...");
+        delay(5000);
+        ESP.restart();
+    }
+
+    Serial.printf("[MEM] DRAM libre: %u KB | PSRAM libre: %u KB\n",
+                  ESP.getFreeHeap() / 1024, ESP.getFreePsram() / 1024);
+
+#if !TINYML_ONLY_MODE
+    if (connectWiFi()) {
+        wakeRenderService();
+    }
+#else
+    Serial.println("[MODO] TINYML_ONLY_MODE=1 (solo inferencia local, sin red).");
+#endif
 }
 
 void loop() {
-    if (WiFi.status() != WL_CONNECTED) {
-        connectWiFi();
-    }
-
-    if (!tlsClient.connected()) {
-        if (!connectWebSocket()) {
-            delay(3000);
-            return;
-        }
-    }
-
     camera_fb_t* fb = esp_camera_fb_get();
     if (!fb) {
         delay(20);
         return;
     }
 
-    bool ok = sendWsBinaryFrame(fb->buf, fb->len);
+#if TINYML_ONLY_MODE
+    TinyMLResult res = detector.detect(fb, TARGET_LABEL, PERSON_MIN_CONF);
     esp_camera_fb_return(fb);
 
-    if (!ok) {
-        Serial.println("[WSS] Error enviando frame; reconectando...");
+    if (res.ok) {
+        Serial.printf("[TINYML] dsp=%dms inf=%dms | persona=%s (conf=%.2f, n=%u)\n",
+                      res.dsp_ms, res.inference_ms,
+                      res.person_detected ? "SI" : "NO",
+                      res.max_confidence, res.person_count);
+    }
+    delay(50);
+    return;
+#endif
+
+    uint32_t now = millis();
+
+    if (currentState == STATE_STANDBY_EDGE) {
+        TinyMLResult res = detector.detect(fb, TARGET_LABEL, PERSON_MIN_CONF);
+
+        if (res.ok && res.person_detected) {
+            consecutiveHits++;
+            Serial.printf("[BORDE] Posible persona (%u/%u) conf=%.2f (%dms)\n",
+                          consecutiveHits, CONFIRM_HITS, res.max_confidence, res.inference_ms);
+
+            if (consecutiveHits >= CONFIRM_HITS) {
+                consecutiveHits = 0;
+                onPersonConfirmed(res);
+
+                if (connectWiFi()) {
+                    if (!connectWebSocket()) {
+                        wakeRenderService();
+                        connectWebSocket();
+                    }
+                    if (tlsClient.connected()) {
+                        // Envía de inmediato el mismo JPEG que disparó el evento
+                        sendWsBinaryFrame(fb->buf, fb->len);
+                        currentState = STATE_STREAMING_EVENT;
+                        streamUntilMs = millis() + STREAM_COOLDOWN_MS;
+                        lastRecheckMs = millis();
+                    }
+                }
+            }
+        } else {
+            consecutiveHits = 0;
+        }
+
+        esp_camera_fb_return(fb);
+        delay(40);
+        return;
+    }
+
+    // Envía frame JPEG hacia Render -> NVR (YOLO26n)
+    if (!sendWsBinaryFrame(fb->buf, fb->len)) {
+        Serial.println("[WS] Error enviando frame; cerrando túnel.");
         tlsClient.stop();
-        delay(1000);
+        esp_camera_fb_return(fb);
+        currentState = STATE_STANDBY_EDGE;
+        return;
+    }
+
+    // Revalidación periódica en el borde para extender la grabación si la persona sigue ahí
+    if (now - lastRecheckMs >= RECHECK_EVERY_MS) {
+        lastRecheckMs = now;
+        TinyMLResult res = detector.detect(fb, TARGET_LABEL, PERSON_MIN_CONF);
+        if (res.ok && res.person_detected) {
+            streamUntilMs = millis() + STREAM_COOLDOWN_MS;
+            Serial.printf("[BORDE] Persona aún presente (conf=%.2f); extendiendo stream.\n",
+                          res.max_confidence);
+        }
+    }
+
+    esp_camera_fb_return(fb);
+
+    // Finaliza la transmisión al vencer el cooldown sin detecciones
+    if ((int32_t)(millis() - streamUntilMs) >= 0) {
+        Serial.println("[EVENTO] Cooldown finalizado sin presencia. Cerrando WSS.");
+        tlsClient.stop();
+        currentState = STATE_STANDBY_EDGE;
         return;
     }
 
